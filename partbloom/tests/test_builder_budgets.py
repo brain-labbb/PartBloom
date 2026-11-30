@@ -29,7 +29,7 @@ def test_coarse_forwards_independent_request_limits(tmp_path,monkeypatch):
     assert config['max_api_steps']==10 and config['repair_max_api_steps']==20
     calls=[]
     monkeypatch.setattr(run,'invoke',lambda script,args,*a,**kw:calls.append(args))
-    run.coarse(tmp_path/'image',tmp_path/'out',tmp_path/'api',config,{})
+    run.coarse(tmp_path/'image',tmp_path/'out',tmp_path/'api',config,{},tmp_path/'views')
     args=calls[0]
     assert args[args.index('--max-api-steps')+1]==10
     assert args[args.index('--repair-max-api-steps')+1]==20
@@ -46,17 +46,24 @@ def test_runner_uses_repair_budget_and_keeps_neighbor_permissions(tmp_path,monke
         calls.append((round_no,kwargs))
         if kwargs.get('part_id'):
             canvas.apply(edit(kwargs['part_id']))
+    views=tmp_path/'views';views.mkdir()
+    (views/'ss_occupancy_64.npy').touch();(views/'views.json').touch()
     monkeypatch.setattr(agent,'Client',Client)
-    monkeypatch.setattr(agent,'plan_parts',lambda *a:graph)
+    monkeypatch.setattr(agent,'orient_target',lambda *a:{'info':{'bbox':[[0,0,0],[63,63,63]]}})
+    monkeypatch.setattr(agent,'revert_if_worse',lambda *a:None)
+    monkeypatch.setattr(agent,'TARGET',None);monkeypatch.setattr(agent,'TARGET_VIEWS',None)   # main() sets them
+    monkeypatch.setattr(agent.target_guidance,'overlay',lambda *a,**k:str(image))
+    monkeypatch.setattr(agent.target_guidance,'stack',lambda *a,**k:str(image))
+    monkeypatch.setattr(agent,'plan_with_audit',lambda *a:graph)
     monkeypatch.setattr(agent,'run_builder',builder)
     monkeypatch.setattr(agent,'save_round',lambda *a:None)
     monkeypatch.setattr(agent,'render_views',lambda *a:str(image))
     monkeypatch.setattr(agent,'publish_round',lambda *a:None)
     monkeypatch.setattr(agent,'run_reviewer',lambda *a:{'issues':[{'part':'leg','problem':'contact'}]})
     monkeypatch.setattr(sys,'argv',['agent_runner.py','--image',str(image),'--out',str(out),
-        '--api-config',str(tmp_path/'api.json'),'--max-api-steps','7','--repair-max-api-steps','18'])
+        '--api-config',str(tmp_path/'api.json'),'--voxel-target',str(views),'--max-api-steps','7','--repair-max-api-steps','18'])
     agent.main()
-    assert [(r,k['max_api_steps']) for r,k in calls]==[(0,7),(0,7),(1,18),(2,18)]
+    assert [(r,k['max_api_steps']) for r,k in calls]==[(0,7),(0,7),(1,18),(2,18)]   # parts are one piece: no connect rounds
     assert all('part_id' not in k for r,k in calls if r>0)
     assert json.loads((out/'prompt_protocol.json').read_text())['budgets']['repair_max_api_steps']==18
 

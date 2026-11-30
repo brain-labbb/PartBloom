@@ -1,17 +1,21 @@
 {
-  "model": "gpt-6.1-sol",
-  "reasoning_effort": "high",
+  "model": "claude-opus-5-5",
+  "reasoning_effort": "medium",
   "repairs": 2,
   "max_api_steps": 10,
   "repair_max_api_steps": 20,
-  "decode_mode": "parts",
+  "audit_rounds": 2,
+  "reference_seed": 42,
   "noise_time": 0.65,
   "steps": 12,
   "mesh_inner_visibility": 0.01,
+  "refine_seeds": 3,
+  "protect_threshold": 0.05,
+  "texture": true,
+  "texture_size": 2048,
+  "texture_appearance": "whole",
   "python_gpu": ".venv/bin/python",
   "vendor": "vendor",
   "weights": "weights",
-  "blender": "blender",
-  "texture": true,
-  "texture_size": 1024
+  "blender": "blender"
 }

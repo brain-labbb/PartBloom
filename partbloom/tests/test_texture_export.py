@@ -11,7 +11,7 @@ def source_fixture(tmp_path):
     source.mkdir()
     (source / 'shared_slat.pt').write_bytes(b'frozen latent')
     (source / 'part_index.json').write_text('[{"index":0,"part":"body"}]')
-    np.save(source / 'allind.npy', [[1, 2, 3]])
+    np.save(source / 'support.npy', [[1, 2, 3]])
     np.save(source / 'part_labels.npy', [0])
     (source / 'objs/0').mkdir(parents=True)
     (source / 'objs/0/0.obj').write_text('v 0 0 0\n')

@@ -22,19 +22,19 @@ def test_brush_translate():
     assert not v.parts['wheel'][10,10,13]
 
 
-def test_export_official_compatible_shape_and_order(tmp_path):
+def test_export_keeps_solid_material_without_shell(tmp_path):
+    import json
     v=VoxelCanvas()
     for k in (0,1):
-        v.apply({'op':'polygon','part':f'part{k}','plane':'xy','start':5+k*12,'end':7+k*12,
+        v.apply({'op':'polygon','part':f'part{k}','plane':'xy','start':5+k*2,'end':7+k*2,
                  'vertices':[[7,7],[17,7],[17,17],[7,17]]})
     result=v.export(tmp_path)
     assert result['parts']==2
-    a=np.load(tmp_path/'allind.npy')
-    b=np.concatenate([np.load(tmp_path/'ind_0.npy'),np.load(tmp_path/'ind_1.npy')])
-    assert np.array_equal(a,b)
-    assert a.ndim==2 and a.shape[1]==3
-    assert a.dtype==np.int64
-    assert a.min()>=0 and a.max()<64
-    dense = np.load(tmp_path/'dense_parts.npz')['volumes']
-    assert dense.shape==(2,64,64,64)
-    assert len(a)<dense.sum()
+    assert not list(tmp_path.glob('*ind*.npy'))
+    with np.load(tmp_path/'dense_parts.npz') as d:
+        assert d['names'].tolist()==['part0','part1']
+        assert np.array_equal(d['volumes'], np.stack([v.parts['part0'], v.parts['part1']]))
+    index=json.loads((tmp_path/'part_index.json').read_text())
+    assert [e['voxels'] for e in index]==[363, 363]
+    assert index[1]['overlap_with_earlier_parts']==121
+    assert result['material_voxels']==605

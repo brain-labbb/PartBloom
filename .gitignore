@@ -1,7 +1,14 @@
-scripts/
-renders/
+# Python
 __pycache__/
-assets/*.json
-assets/*_full.jpg
-assets/codeverse_comparison.jpg
-assets/orientation_review.jpg
+*.py[cod]
+.pytest_cache/
+.venv/
+
+# Third-party code and weights (see README: Setup)
+vendor/
+weights/
+
+# Local configs and outputs
+*.local.json
+my_api.json
+outputs/

@@ -19,6 +19,7 @@ COLORS = [
 def _scene_points(canvas):
     xyz, col = [], []
     for i, (_, volume) in enumerate(canvas.parts.items()):
+        # Drawing only: buried cells are always overpainted, so skip them for speed.
         surface = volume & ~binary_erosion(volume, generate_binary_structure(3, 1), border_value=0)
         coords = np.argwhere(surface)
         xyz.append(coords)
@@ -83,3 +84,4 @@ def render_views(canvas, output_dir):
         collage.paste(img,((i%2)*336,(i//2)*336))
     collage.save(out/'preview.png')
     return str(out/'preview.png')
+

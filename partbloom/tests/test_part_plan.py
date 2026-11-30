@@ -26,7 +26,7 @@ def test_graph_and_per_part_tools():
  assert r['results'][0]['ok'] is False and not v.parts
 
 
-def test_repair_preserves_graph_order_and_surface_indices(tmp_path):
+def test_repair_preserves_graph_order(tmp_path):
  v=VoxelCanvas()
  for part,x in [('frame',20),('seat',35)]:v.apply({'op':'brush','part':part,'points':[[x,20,20]],'radius':2})
  image=tmp_path/'input.png';Image.new('RGB',(8,8),'white').save(image)
@@ -34,12 +34,12 @@ def test_repair_preserves_graph_order_and_surface_indices(tmp_path):
  assert [i['part'] for i in json.loads((out/'part_index.json').read_text())]==['seat','frame']
  v.apply({'op':'clear','part':'seat'});v.apply({'op':'brush','part':'seat','points':[[35,20,21]],'radius':2})
  save_round(v,graph(),out,image)
- assert np.array_equal(np.load(out/'allind.npy'),np.concatenate([np.load(out/'ind_0.npy'),np.load(out/'ind_1.npy')]))
+ with np.load(out/'dense_parts.npz') as d:assert d['names'].tolist()==['seat','frame'] and d['volumes'][0,35,20,21]
  assert list(v.parts)==['seat','frame']
 
 
-def test_reexport_removes_stale_indices(tmp_path):
+def test_reexport_drops_cleared_part(tmp_path):
  v=VoxelCanvas()
  for part,x in [('a',10),('b',30)]:v.apply({'op':'brush','part':part,'points':[[x,20,20]],'radius':2})
  v.export(tmp_path);v.apply({'op':'clear','part':'b'});v.export(tmp_path)
- assert not (tmp_path/'ind_1.npy').exists()
+ assert [e['part'] for e in json.loads((tmp_path/'part_index.json').read_text())]==['a']

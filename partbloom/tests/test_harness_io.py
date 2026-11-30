@@ -49,9 +49,8 @@ def test_published_round_matches_independent_export_and_render(tmp_path):
     rd=tmp_path/'round';old=tmp_path/'old';out=tmp_path/'published';out.mkdir()
     save_round(canvas,graph,rd,reference);render_views(canvas,rd/'views')
     save_round(canvas,graph,old,reference);render_views(canvas,old/'views_final')
-    (out/'ind_99.npy').write_bytes(b'stale');(out/'agent_status.json').write_text('keep')
+    (out/'agent_status.json').write_text('keep')
     publish_round(rd,out)
-    assert not (out/'ind_99.npy').exists()
     assert (out/'agent_status.json').read_text()=='keep'
     for p in old.rglob('*'):
         if p.is_file():assert p.read_bytes()==(out/p.relative_to(old)).read_bytes()

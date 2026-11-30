@@ -1,4 +1,5 @@
-"""Unified entry point; paths supplied on the CLI are relative to the caller."""
+"""PartBloom (TRELLIS version): image -> TRELLIS 1 voxel target -> Agent voxel parts -> guided TRELLIS 1 refinement
+(3 seeds, Reviewer pick) -> fused part meshes -> whole-object texture. Paths on the CLI are relative to the caller."""
 import argparse
 import hashlib
 import json
@@ -10,19 +11,27 @@ import sys
 
 PACKAGE = Path(__file__).resolve().parent
 PROJECT = PACKAGE.parent
+CONFIG = PACKAGE / 'configs' / 'default.json'
 
 
 def load_config(path=None):
-    config = json.loads((PACKAGE / 'configs/default.json').read_text())
+    config = json.loads(CONFIG.read_text())
     if path:
         config.update(json.loads(Path(path).read_text()))
     for key in ('max_api_steps', 'repair_max_api_steps'):
         if type(config[key]) is not int or config[key] < 1:
             raise ValueError(f'{key} must be a positive integer')
+    if type(config.get('audit_rounds', 0)) is not int or not 0 <= config.get('audit_rounds', 0) <= 3:
+        raise ValueError('audit_rounds must be an integer 0..3')
+    if type(config.get('refine_seeds', 1)) is not int or not 1 <= config.get('refine_seeds', 1) <= 8:
+        raise ValueError('refine_seeds must be an integer 1..8')
+    if not isinstance(config['protect_threshold'], (int, float)) or not 0 <= config['protect_threshold'] < 1:
+        raise ValueError('protect_threshold must be a number in [0, 1)')
     for key in ('python_gpu', 'vendor', 'weights', 'blender'):
         value = Path(config[key]).expanduser()
-        if key == 'blender' and len(value.parts) == 1:
-            continue  # a bare command name is looked up on PATH
+        if key == 'blender' and len(value.parts) == 1 and shutil.which(config[key]):
+            config[key] = shutil.which(config[key])   # a bare command name is looked up on PATH
+            continue
         # Preserve the virtualenv executable path: resolving its symlink bypasses
         # pyvenv.cfg and silently selects the parent interpreter's packages.
         config[key] = str((PROJECT / value).absolute() if not value.is_absolute() else value)
@@ -51,7 +60,7 @@ def completed(folder, stage):
         return False
     if stage == 'agent':
         return all((folder / name).is_file() for name in
-                   ('allind.npy', 'part_index.json', 'cond_img.png', 'dense_parts.npz'))
+                   ('part_index.json', 'cond_img.png', 'dense_parts.npz'))
     if stage == 'texture':
         from pipeline.texture_export import artifacts_valid
         return artifacts_valid(folder, json.loads(status.read_text()))
@@ -63,22 +72,68 @@ def fresh(folder):
         raise FileExistsError(f'Output already exists: {folder}. Choose a new folder.')
 
 
-def coarse(image, out, api_config, config, env):
+def reference_views(image, out, config, env):
+    """TRELLIS 1 reconstruction of the input (pipeline/reference_views.py): the voxel target
+    (ss_occupancy_64.npy + views.json) in one folder; reused when present."""
+    if not (out / 'reference_sheet.png').is_file():
+        invoke('reference_views.py', ['--image', image, '--out', out, '--seed', config.get('reference_seed', 42)],
+               config, env, gpu=True)
+    return out
+
+
+def coarse(image, out, api_config, config, env, views):
     fresh(out)
     protocol_args = ['--protocol', config['protocol']] if config.get('protocol') else []
     invoke('agent_runner.py', ['--image', image, '--out', out, '--api-config', api_config,
            '--model', config['model'], '--reasoning-effort', config['reasoning_effort'],
            '--repairs', config['repairs'], '--max-api-steps', config['max_api_steps'],
-           '--repair-max-api-steps', config['repair_max_api_steps'], *protocol_args], config, env)
+           '--repair-max-api-steps', config['repair_max_api_steps'],
+           '--audit-rounds', config.get('audit_rounds', 0), '--voxel-target', views, *protocol_args], config, env)
 
 
 def refine(source, out, config, env):
     fresh(out)
-    repair_args = ['--restore-missing-parts'] if config.get('restore_missing_parts', False) else []
+    repair_args = ['--protect-threshold', config['protect_threshold']]
+    if config.get('seed', 1) != 1:
+        repair_args += ['--seed', config['seed']]
     invoke('guided_part_pipeline.py', ['--source', source, '--out', out,
-           '--decode-mode', config['decode_mode'], '--noise-time', config['noise_time'],
+           '--noise-time', config['noise_time'],
            '--steps', config['steps'], '--mesh-inner-visibility', config['mesh_inner_visibility'], *repair_args],
            config, env, gpu=True)
+
+
+def refine_and_select(image, source, out, config, env, api_config):
+    """Refine the coarse model with seeds 1..refine_seeds (in parallel, one per visible GPU, else in turn) into
+    OUT/refined_s<k>, let the Reviewer pick one (pipeline/select_refinement.py) and link OUT/refined to it."""
+    from concurrent.futures import ThreadPoolExecutor
+    seeds = list(range(1, config['refine_seeds'] + 1))
+    gpus = [g for g in env.get('CUDA_VISIBLE_DEVICES', '').split(',') if g.strip()]
+
+    def one(k):
+        folder = out / f'refined_s{k}'
+        if completed(folder, 'decode'):
+            return folder
+        if folder.exists():
+            shutil.rmtree(folder)
+        local = dict(env)
+        if gpus:
+            local['CUDA_VISIBLE_DEVICES'] = gpus[(k - 1) % len(gpus)]
+        refine(source, folder, {**config, 'seed': k}, local)
+        return folder
+    with ThreadPoolExecutor(max(1, min(len(seeds), len(gpus) or 1))) as pool:
+        folders = list(pool.map(one, seeds))
+    args = ['--out', out, '--image', image, '--plan', source / 'part_graph.json', '--coarse', source,
+            '--blender', config['blender'], '--candidates', *folders]
+    if api_config is not None:
+        args += ['--api-config', api_config, '--model', config['model'], '--reasoning-effort', config['reasoning_effort']]
+        if config.get('protocol'):
+            args += ['--protocol', config['protocol']]
+    invoke('select_refinement.py', args, config, env)
+    chosen = Path(json.loads((out / 'selection.json').read_text())['chosen'])
+    link = out / 'refined'
+    if link.is_symlink() or link.exists():
+        link.unlink()
+    link.symlink_to(chosen.name)
 
 
 def render(source, out, config, env, view):
@@ -89,7 +144,8 @@ def render(source, out, config, env, view):
 
 
 def texture(source, out, config, env, resume=False):
-    args = ['--source', source, '--out', out, '--texture-size', config['texture_size']]
+    args = ['--source', source, '--out', out, '--texture-size', config['texture_size'],
+            '--appearance', config['texture_appearance']]
     if resume:
         args.append('--resume')
     invoke('texture_export.py', args, config, env, gpu=True)
@@ -100,21 +156,13 @@ def texture(source, out, config, env, resume=False):
                         '--output', str(out / 'preview.png')], env=env, check=True)
 
 
-def resume_manifest_matches(saved, current):
-    # Older geometry-only runs predate restored native texture export.
-    saved = dict(saved)
-    saved['config'] = dict(saved['config'])
-    for name in ('texture', 'texture_size'):
-        saved['config'].setdefault(name, current['config'][name])
-    return saved == current
-
-
 def main(argv=None):
-    parser = argparse.ArgumentParser(description='Image → Agent voxel parts → guided TRELLIS → part meshes')
+    parser = argparse.ArgumentParser(description='PartBloom: image -> Agent voxel parts on the TRELLIS 1 voxel target '
+                                                 '-> guided TRELLIS 1 refinement -> fused part meshes -> texture')
     sub = parser.add_subparsers(dest='command', required=True)
     for name in ('run', 'coarse', 'refine', 'redecode', 'texture', 'render', 'doctor'):
         p = sub.add_parser(name)
-        p.add_argument('--config', type=Path, help='JSON overrides; resource paths relative to project root')
+        p.add_argument('--config', type=Path, help='JSON overrides of partbloom/configs/default.json; resource paths relative to the repository root')
         p.add_argument('--gpu', help='CUDA device index or UUID; otherwise inherit CUDA_VISIBLE_DEVICES')
         if name != 'doctor':
             p.add_argument('--out', required=True, type=Path)
@@ -122,15 +170,13 @@ def main(argv=None):
             p.add_argument('--image', required=True, type=Path)
             p.add_argument('--api-config', required=True, type=Path)
             p.add_argument('--model')
-            p.add_argument('--protocol', choices=['responses', 'generate_content', 'anthropic', 'chat_completions'])
+            p.add_argument('--protocol', choices=['responses', 'generate_content', 'anthropic', 'chat_completions', 'claude_code'])
             p.add_argument('--reasoning-effort', choices=['low', 'medium', 'high'])
         if name in ('refine', 'redecode', 'texture', 'render'):
             p.add_argument('--source', required=True, type=Path)
         if name in ('run', 'refine', 'redecode'):
-            p.add_argument('--decode-mode', choices=['parts', 'joint'])
-        if name in ('run', 'refine', 'redecode'):
             p.add_argument('--texture', action=argparse.BooleanOptionalAction, default=None,
-                           help='Restore TRELLIS native texture export (default: enabled)')
+                           help='TRELLIS native texture export (default: enabled)')
         if name in ('run', 'refine', 'redecode', 'texture'):
             p.add_argument('--texture-size', type=int, choices=[512, 1024, 2048])
         if name in ('run', 'texture'):
@@ -139,14 +185,14 @@ def main(argv=None):
             p.add_argument('--view', choices=['oblique', 'front', 'side', 'top'], default='oblique')
     a = parser.parse_args(argv)
     config = load_config(a.config)
-    for name in ('model', 'reasoning_effort', 'decode_mode', 'protocol', 'texture', 'texture_size'):
+    for name in ('model', 'reasoning_effort', 'protocol', 'texture', 'texture_size'):
         if getattr(a, name, None) is not None:
             config[name] = getattr(a, name)
     env = environment(config, a.gpu)
     if a.command == 'doctor':
         paths = {key: Path(config[key]) for key in ('python_gpu', 'vendor', 'weights', 'blender')}
-        paths.update(trellis=Path(config['vendor']) / 'PhysX-Omni/trellis',
-                     decoder=Path(config['vendor']) / 'PhysX-Omni/decoder_each.py',
+        paths.update(trellis=Path(config['vendor']) / 'TRELLIS/trellis',
+                     flexicubes=Path(config['vendor']) / 'TRELLIS/trellis/representations/mesh/flexicubes/flexicubes.py',
                      dinov2=Path(config['vendor']) / 'dinov2/hubconf.py',
                      trellis_weights=Path(config['weights']) / 'TRELLIS-image-large/pipeline.json',
                      dino_weights=Path(config['weights']) / 'dinov2/dinov2_vitl14_reg4_pretrain.pth')
@@ -154,8 +200,6 @@ def main(argv=None):
             native = json.loads(paths['trellis_weights'].read_text())
             gs = Path(config['weights']) / 'TRELLIS-image-large' / native['args']['models']['slat_decoder_gs']
             paths.update(gaussian_config=gs.with_suffix('.json'), gaussian_weights=gs.with_suffix('.safetensors'))
-        if len(paths['blender'].parts) == 1:  # bare command name, found on PATH
-            paths['blender'] = Path(shutil.which(paths['blender']) or paths['blender'])
         result = {key: {'path': str(path), 'exists': path.exists()} for key, path in paths.items()}
         print(json.dumps(result, indent=2))
         return 0 if all(item['exists'] for item in result.values()) else 1
@@ -165,20 +209,19 @@ def main(argv=None):
         if not image.is_file() or not a.api_config.is_file():
             parser.error('Input image and external API config must exist')
     if a.command == 'coarse':
-        coarse(image, out, a.api_config.resolve(), config, env)
+        views = reference_views(image, out.with_name(out.name + '_reference_views'), config, env)
+        coarse(image, out, a.api_config.resolve(), config, env, views)
     elif a.command == 'refine':
         refine(a.source.resolve(), out, config, env)
         if config['texture']:
             texture(out, out / 'textured', config, env)
     elif a.command == 'redecode':
         fresh(out)
-        invoke('prepare_cached_decode.py', ['--source', a.source.resolve(), '--out', out,
-               '--mode', config['decode_mode']], config, env)
+        invoke('prepare_cached_decode.py', ['--source', a.source.resolve(), '--out', out], config, env)
         experiment_path = out / 'experiment.json'
         experiment = json.loads(experiment_path.read_text())
         experiment['mesh_inner_visibility'] = config['mesh_inner_visibility']
         experiment_path.write_text(json.dumps(experiment, indent=2))
-        env['PARTBLOOM_SAVE_MESH_STAGES'] = '1'
         invoke('cached_part_decode.py', ['--out', out, '--mesh-inner-visibility',
                config['mesh_inner_visibility']], config, env, gpu=True)
         if config['texture']:
@@ -188,24 +231,29 @@ def main(argv=None):
     elif a.command == 'render':
         render(a.source.resolve(), out, config, env, a.view)
     elif a.command == 'run':
+        from prompts.definitions import PROMPT_VERSION
         manifest = {'image': str(image), 'image_sha256': hashlib.sha256(image.read_bytes()).hexdigest(),
-                    'config': config, 'prompt_version': 'functional_motion_voxel_tools_v3'}
+                    'config': config, 'prompt_version': PROMPT_VERSION}
         if out.exists():
             if not a.resume or not (out / 'run.json').is_file():
                 raise FileExistsError('Use a new output folder, or --resume for a previously started run')
-            if not resume_manifest_matches(json.loads((out / 'run.json').read_text()), manifest):
+            if json.loads((out / 'run.json').read_text()) != manifest:
                 raise ValueError('Resume image/config differs from the saved run')
         else:
             out.mkdir(parents=True)
             (out / 'run.json').write_text(json.dumps(manifest, indent=2))
         if not completed(out / 'coarse', 'agent'):
-            # Composite RGBA on white, matching the earlier two-asset experiment.
+            # Composite RGBA inputs on white.
             from PIL import Image
             rgba = Image.open(image).convert('RGBA')
             Image.alpha_composite(Image.new('RGBA', rgba.size, 'white'), rgba).convert('RGB').save(out / 'input.png')
-            coarse(out / 'input.png', out / 'coarse', a.api_config.resolve(), config, env)
+            views = reference_views(out / 'input.png', out / 'reference_views', config, env)
+            coarse(out / 'input.png', out / 'coarse', a.api_config.resolve(), config, env, views)
         if not completed(out / 'refined', 'decode'):
-            refine(out / 'coarse', out / 'refined', config, env)
+            if config.get('refine_seeds', 1) > 1:
+                refine_and_select(out / 'input.png', out / 'coarse', out, config, env, a.api_config.resolve())
+            else:
+                refine(out / 'coarse', out / 'refined', config, env)
         if not (out / 'parts.png').is_file():
             render(out / 'refined/objs', out / 'parts.png', config, env, 'oblique')
         if config['texture']:
@@ -215,4 +263,6 @@ def main(argv=None):
 
 
 if __name__ == '__main__':
+    # The runtime uses top-level `pipeline`, `prompts` and `resources` imports.
+    sys.path[:0] = [str(PACKAGE), str(PACKAGE / 'pipeline')]
     sys.exit(main())
