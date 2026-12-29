@@ -10,6 +10,12 @@ PartBloom is an open-source agentic framework that uses LLMs (Gemini-4-Argon, GP
 
 The current release is the **TRELLIS version**.
 
+## News
+
+- **[2026.12.07]** Our [paper](https://arxiv.org/abs/2612.11570) is now available on arXiv.
+- **[2026.11.30]** 🚀 We released the **[full PartBloom pipeline](https://github.com/brain-labbb/PartBloom/releases/tag/v1.0.0)**.
+- **[2026.10.22]** We released an **[early prototype](https://github.com/brain-labbb/PartBloom/releases/tag/v0.1.0)** of PartBloom.
+
 ## Overview
 
 Given a single image, PartBloom works in two stages:
